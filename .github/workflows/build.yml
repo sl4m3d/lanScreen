@@ -1,0 +1,80 @@
+name: Build LanScreen packages
+
+on:
+  push:
+    branches: ["main", "master"]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  test-and-deb:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install system dependencies for tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3-tk python3-dev xvfb dpkg-dev
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e . pytest
+      - name: Run tests
+        env:
+          DISPLAY: :99
+        run: |
+          Xvfb :99 -screen 0 1280x800x24 &
+          pytest -q
+      - name: Build Debian packages
+        run: |
+          chmod +x scripts/build_debs.sh
+          scripts/build_debs.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lanscreen-deb-packages
+          path: dist/*.deb
+
+  windows-exe:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+      - name: Build Windows agent
+        shell: pwsh
+        run: |
+          pyinstaller --noconfirm --clean --onefile --name LanScreenAgent --paths src `
+            --collect-all websockets --collect-all PIL `
+            scripts/windows_agent.py
+          New-Item -ItemType Directory -Force -Path windows-dist | Out-Null
+          Copy-Item dist\LanScreenAgent.exe windows-dist\
+          Copy-Item windows\*.ps1 windows-dist\
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lanscreen-windows-x64
+          path: windows-dist/*
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [test-and-deb, windows-exe]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-files
+      - name: Publish GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-files/**/*
