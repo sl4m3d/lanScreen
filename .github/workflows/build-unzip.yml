@@ -1,0 +1,124 @@
+name: Build LanScreen packages
+
+on:
+  push:
+    branches: ["main", "master"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-deb:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Extract LanScreen source ZIP
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t archives < <(find . -type f -iname 'LanScreen-Suite*.zip' -not -path './.git/*')
+          if [ "${#archives[@]}" -ne 1 ]; then
+            echo "::error::Expected exactly one LanScreen-Suite*.zip in the repository; found ${#archives[@]}."
+            printf '%s\n' "${archives[@]}"
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/lanscreen-source"
+          unzip -q "${archives[0]}" -d "$RUNNER_TEMP/lanscreen-source"
+          project_file="$(find "$RUNNER_TEMP/lanscreen-source" -mindepth 2 -maxdepth 5 -name pyproject.toml -print -quit)"
+          if [ -z "$project_file" ]; then
+            echo "::error::The ZIP does not contain a project with pyproject.toml."
+            exit 1
+          fi
+          echo "PROJECT_DIR=$(dirname "$project_file")" >> "$GITHUB_ENV"
+          echo "Using source directory: $(dirname "$project_file")"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3-tk python3-dev xvfb dpkg-dev
+
+      - name: Install Python dependencies
+        run: |
+          cd "$PROJECT_DIR"
+          python -m pip install --upgrade pip
+          pip install -e . pytest
+
+      - name: Run tests
+        env:
+          DISPLAY: :99
+        run: |
+          cd "$PROJECT_DIR"
+          Xvfb :99 -screen 0 1280x800x24 &
+          pytest -q
+
+      - name: Build Debian packages
+        run: |
+          cd "$PROJECT_DIR"
+          chmod +x scripts/build_debs.sh
+          scripts/build_debs.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lanscreen-deb-packages
+          path: ${{ env.PROJECT_DIR }}/dist/*.deb
+          if-no-files-found: error
+
+  windows-exe:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Extract LanScreen source ZIP
+        shell: pwsh
+        run: |
+          $archives = @(Get-ChildItem -Path . -Filter "LanScreen-Suite*.zip" -File -Recurse |
+            Where-Object { $_.FullName -notmatch '[\\/]\.git[\\/]' })
+          if ($archives.Count -ne 1) {
+            throw "Expected exactly one LanScreen-Suite*.zip in the repository; found $($archives.Count)."
+          }
+          $extract = Join-Path $env:RUNNER_TEMP "lanscreen-source"
+          New-Item -ItemType Directory -Force -Path $extract | Out-Null
+          Expand-Archive -LiteralPath $archives[0].FullName -DestinationPath $extract -Force
+          $projectFile = Get-ChildItem -Path $extract -Filter "pyproject.toml" -File -Recurse |
+            Select-Object -First 1
+          if (-not $projectFile) {
+            throw "The ZIP does not contain a project with pyproject.toml."
+          }
+          $projectDir = $projectFile.Directory.FullName
+          "PROJECT_DIR=$projectDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Using source directory: $projectDir"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        shell: pwsh
+        run: |
+          Set-Location $env:PROJECT_DIR
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Build Windows executable
+        shell: pwsh
+        run: |
+          Set-Location $env:PROJECT_DIR
+          pyinstaller --noconfirm --clean --onefile --name LanScreenAgent --paths src `
+            --collect-all websockets --collect-all PIL `
+            scripts/windows_agent.py
+          $out = Join-Path $env:GITHUB_WORKSPACE "windows-dist"
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          Copy-Item dist\LanScreenAgent.exe $out\
+          Copy-Item windows\*.ps1 $out\
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lanscreen-windows-x64
+          path: windows-dist/*
+          if-no-files-found: error
